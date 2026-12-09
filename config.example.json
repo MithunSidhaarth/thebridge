@@ -4,5 +4,6 @@
   "roots": ["~/code/bridge-test"],
   "permissionMode": "plan",
   "timeoutMs": 600000,
-  "maxConcurrent": 4
+  "maxConcurrent": 4,
+  "tunnel": false
 }

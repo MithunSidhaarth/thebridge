@@ -12,7 +12,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const assert = require("assert");
-const { createServer } = require("./server.js");
+const { createServer, extractTunnelUrl } = require("./server.js");
 
 const TOKEN = "test-token-123";
 
@@ -283,6 +283,14 @@ async function main() {
   ok("concurrency cap lets one prompt run", statuses[0] === 200);
   ok("concurrency cap refuses the overflow with 429", statuses[1] === 429);
   s3.server.close();
+
+  // tunnel URL parsing (pure, no binary needed)
+  ok(
+    "extracts the public URL from cloudflared output",
+    extractTunnelUrl("2026-12-09 INF |  https://brave-sky-9271.trycloudflare.com  |") ===
+      "https://brave-sky-9271.trycloudflare.com"
+  );
+  ok("returns null when there is no tunnel URL", extractTunnelUrl("Registered tunnel connection") === null);
 
   console.log(`\nAll ${n} checks passed.`);
   server.close();

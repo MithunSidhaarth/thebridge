@@ -1,14 +1,23 @@
+<div align="center">
+
 # thebridge
 
-A small local HTTP server that puts your Claude Code on the network, on your own machine and your own Pro plan.
+**Your Claude Code, on the network — your machine, your Pro plan.**
 
-![node](https://img.shields.io/badge/node-%3E%3D18-339933?logo=node.js&logoColor=white)
-![dependencies](https://img.shields.io/badge/dependencies-0-blue)
-![license](https://img.shields.io/badge/license-MIT-green)
+[![node](https://img.shields.io/badge/node-%3E%3D18-339933?logo=node.js&logoColor=white)](https://nodejs.org)
+[![dependencies](https://img.shields.io/badge/dependencies-0-blue)](package.json)
+[![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![stars](https://img.shields.io/github/stars/MithunSidhaarth/thebridge?style=flat&logo=github)](https://github.com/MithunSidhaarth/thebridge/stargazers)
+[![issues](https://img.shields.io/github/issues/MithunSidhaarth/thebridge)](https://github.com/MithunSidhaarth/thebridge/issues)
+[![last commit](https://img.shields.io/github/last-commit/MithunSidhaarth/thebridge)](https://github.com/MithunSidhaarth/thebridge/commits)
 
-Claude Code is great until you want to use it from somewhere other than the terminal it is running in. thebridge is a single Node file that wraps the official `claude` CLI and exposes it over HTTP, so a remote assistant, a script, or a phone can list sessions, read replies, browse a project and send prompts, without anyone opening a browser or touching the claude.ai website.
+<img src="docs/architecture.svg" alt="A remote caller reaches thebridge over an HTTPS tunnel; the bridge, bound to localhost and guarded by a token, spawns the claude CLI in plan mode, which reads and writes your sessions and allowed folders." width="880">
 
-Zero dependencies. No build step. No accounts.
+</div>
+
+Claude Code is great until you want to use it from somewhere other than the terminal it is running in. **thebridge** is a single Node file that wraps the official `claude` CLI and puts it behind HTTP, so a remote assistant, a script, or your phone can list sessions, read replies, browse a project and send prompts — without opening a browser or touching the claude.ai website.
+
+Everything runs through the official `claude` CLI on your own machine and your own plan. Nothing is scraped, automated or reverse-engineered. Zero dependencies, no build step, no accounts.
 
 ## What it does
 
@@ -17,8 +26,7 @@ Zero dependencies. No build step. No accounts.
 - **Start a session.** Send a prompt to a project folder and get the reply back as JSON.
 - **Continue a session.** Follow up inside an existing conversation with `claude --resume`, so context carries over.
 - **Browse files.** List a directory or read a file, confined to the folders you configure.
-
-Everything runs through the official `claude` CLI. Nothing is scraped, automated or reverse-engineered.
+- **Carry its own tunnel.** Optionally start and manage a cloudflared tunnel for you, and print the public URL.
 
 ## Quick start
 
@@ -47,22 +55,53 @@ It listens on `127.0.0.1:4173`. Check it:
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:4173/health
 ```
 
-To reach it from outside your machine, put a tunnel in front:
-
-```bash
-cloudflared tunnel --url http://127.0.0.1:4173   # no account needed, URL changes each run
-# or
-ngrok http 4173
-```
-
 Send a prompt:
 
 ```bash
-curl -X POST https://your-tunnel.trycloudflare.com/sessions/new \
+curl -X POST http://127.0.0.1:4173/sessions/new \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"cwd": "/home/you/code/bridge-test", "prompt": "what does this folder do?"}'
 ```
+
+## Exposing it: the tunnel
+
+thebridge binds to `127.0.0.1`, so on its own it is reachable only from your own machine. To use it from your phone or a remote assistant, put an HTTPS tunnel in front.
+
+### Let the bridge do it
+
+Install [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) once, then start the bridge with the tunnel turned on:
+
+```bash
+BRIDGE_TUNNEL=1 node server.js
+# or set "tunnel": true in config.json
+```
+
+The bridge spawns a cloudflared quick tunnel, waits for the public URL, prints it, and tears the tunnel down when you stop the server:
+
+```text
+thebridge listening on http://127.0.0.1:4173
+roots: /home/you/code/bridge-test
+permission mode: plan
+starting tunnel...
+
+public URL: https://brave-sky-9271.trycloudflare.com
+try it:     curl -H "Authorization: Bearer <token>" https://brave-sky-9271.trycloudflare.com/health
+```
+
+Quick tunnels need no Cloudflare account, and the URL changes every run. If `cloudflared` is not on your `PATH`, point `TUNNEL_BIN` at it; if it is missing entirely, the bridge says so and keeps serving locally.
+
+### Or run your own
+
+Leave `BRIDGE_TUNNEL` off and front it yourself with whatever you prefer:
+
+```bash
+cloudflared tunnel --url http://127.0.0.1:4173   # no account needed
+# or
+ngrok http 4173
+```
+
+Either way, closing the tunnel closes the door.
 
 ## API
 
@@ -81,7 +120,7 @@ Prompts are answered synchronously and can take minutes. One prompt per session 
 
 ## Configuration
 
-Settings come from `config.json` next to `server.js`. Each key has an environment-variable override.
+Settings come from `config.json` next to `server.js`. Each key has an environment-variable override, and the environment wins.
 
 | Key | Env | Default | What it does |
 | --- | --- | --- | --- |
@@ -92,10 +131,12 @@ Settings come from `config.json` next to `server.js`. Each key has an environmen
 | `allowedTools` | `BRIDGE_ALLOWED_TOOLS` | none | Optional comma-separated tool allowlist passed to `claude --allowedTools` |
 | `timeoutMs` | `BRIDGE_TIMEOUT_MS` | `600000` | How long a single prompt may run before it is killed |
 | `maxConcurrent` | `BRIDGE_MAX_CONCURRENT` | `4` | Most prompts allowed to run at once across all sessions; the overflow gets `429` |
+| `tunnel` | `BRIDGE_TUNNEL` | `false` | Start and manage a cloudflared tunnel automatically |
+| `tunnelBin` | `TUNNEL_BIN` | `cloudflared` | Path to the tunnel binary, if it is not on `PATH` |
 | `claudeHome` | `CLAUDE_HOME` | `~/.claude` | Where sessions are read from |
 | `claudeBin` | `CLAUDE_BIN` | `claude` | Path to the CLI, if it is not on `PATH` |
 
-An environment variable wins over the same key in `config.json`. Paths may start with `~`. A missing token, or an out-of-range `port`, `timeoutMs` or `maxConcurrent`, stops the server at startup rather than running misconfigured.
+Paths may start with `~`. A missing token, or an out-of-range `port`, `timeoutMs` or `maxConcurrent`, stops the server at startup rather than running misconfigured.
 
 Generate a token with `openssl rand -hex 24`.
 
@@ -105,9 +146,9 @@ This server runs prompts on your machine, so the defaults are deliberately tight
 
 - **Read-only prompts.** Remote prompts run with `--permission-mode plan`: Claude can read and answer, but not edit files or run commands. Loosening that is a change in your `config.json`, never something a caller can ask for per request.
 - **Roots are a hard boundary.** Sessions whose project folder sits outside `roots` are invisible, `cwd` outside `roots` is rejected with `403` (including `..` escapes and symlinks that point out of a root), and file browsing cannot leave them.
-- **Token on everything.** Wrong or missing token, `401`, no information leaked.
+- **Token on everything.** Wrong or missing token, `401`, no information leaked. The token is never logged, and it is stripped from the environment of the `claude` child process.
 - **Localhost only.** The process binds to `127.0.0.1`. The tunnel decides what gets out, so closing the tunnel closes the door.
-- **One prompt per session.** Concurrent prompts on the same session are refused rather than interleaved.
+- **One prompt per session, and a global cap.** Concurrent prompts on the same session are refused rather than interleaved, and `maxConcurrent` bounds how many `claude` processes can run at once.
 
 Start with a single empty test folder and no secrets in it. Widen `roots` once you are comfortable, and run the server when you need it rather than leaving it up permanently.
 
@@ -117,7 +158,7 @@ Start with a single empty test folder and no secrets in it. Widen `roots` once y
 node test.js
 ```
 
-45 checks against a stub `claude` binary and a fake `~/.claude`, exiting non-zero on the first failure: auth, session listing and filtering, root confinement in both directions (including `..` and symlink escapes), message reading, new and resumed prompts, the exact permission flags handed to the CLI, path-traversal rejection, file-read limits, malformed and oversized request bodies, and the global concurrency cap.
+47 checks against a stub `claude` binary and a fake `~/.claude`, exiting non-zero on the first failure: auth, session listing and filtering, root confinement in both directions (including `..` and symlink escapes), message reading, new and resumed prompts, the exact permission flags handed to the CLI, path-traversal rejection, file-read limits, malformed and oversized request bodies, the global concurrency cap, and tunnel-URL parsing.
 
 ## Notes
 
@@ -125,8 +166,14 @@ node test.js
 - Windows: run it under WSL or Git Bash.
 - Anyone holding both the tunnel URL and the token can run prompts inside `roots`. Treat the token like a password: keep it in `config.json`, never in chat or a commit.
 
+## Contributing
+
+thebridge is deliberately one small, readable file, and the aim is to keep it that way.
+
+- Found a bug, or a way around the root confinement? [Open an issue](https://github.com/MithunSidhaarth/thebridge/issues) — security reports especially welcome.
+- Keep changes zero-dependency, and keep `node test.js` green.
+- The pull requests that merge fastest are the ones that add a test for the thing they change.
+
 ## License
 
-MIT.
-
-Built with AI assistance.
+MIT © [Mithun Sidhaarth](https://github.com/MithunSidhaarth). Built with AI assistance.

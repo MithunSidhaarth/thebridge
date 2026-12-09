@@ -49,6 +49,8 @@ function loadConfig() {
       ? process.env.BRIDGE_ALLOWED_TOOLS.split(",").map((s) => s.trim()).filter(Boolean)
       : null,
     maxConcurrent: Number(process.env.BRIDGE_MAX_CONCURRENT || DEFAULT_MAX_CONCURRENT),
+    tunnel: /^(1|true|yes|on)$/i.test(process.env.BRIDGE_TUNNEL || ""),
+    tunnelBin: process.env.TUNNEL_BIN || "cloudflared",
   };
   const cfgPath = path.join(__dirname, "config.json");
   if (fs.existsSync(cfgPath)) {
@@ -68,6 +70,8 @@ function loadConfig() {
       cfg.allowedTools = file.allowedTools;
     if (file.maxConcurrent != null && !process.env.BRIDGE_MAX_CONCURRENT)
       cfg.maxConcurrent = Number(file.maxConcurrent);
+    if (file.tunnel != null && !process.env.BRIDGE_TUNNEL) cfg.tunnel = !!file.tunnel;
+    if (file.tunnelBin && !process.env.TUNNEL_BIN) cfg.tunnelBin = file.tunnelBin;
   }
 
   // Normalise roots up front so "~", relative paths and the values shown in
@@ -502,6 +506,50 @@ function safeSize(file) {
   }
 }
 
+// ---------- Tunnel (optional cloudflared quick tunnel) ----------
+
+// Pull the public URL out of cloudflared's log output. Kept pure so it can be
+// tested without the binary; cloudflared prints the URL on stderr.
+function extractTunnelUrl(text) {
+  const m = /https:\/\/[a-z0-9][-a-z0-9]*\.trycloudflare\.com/i.exec(String(text));
+  return m ? m[0] : null;
+}
+
+// Spawn `cloudflared tunnel --url http://127.0.0.1:<port>`, watch its output for
+// the public URL, and call onReady(url) once. Returns the child so the caller
+// can kill it on shutdown. Never throws: a missing binary is reported and the
+// local server keeps running.
+function startTunnel(cfg, onReady) {
+  const child = spawn(cfg.tunnelBin, ["tunnel", "--url", `http://127.0.0.1:${cfg.port}`], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let url = null;
+  let errored = false;
+  const scan = (d) => {
+    if (url) return;
+    const found = extractTunnelUrl(d);
+    if (found) {
+      url = found;
+      onReady(url);
+    }
+  };
+  child.stdout.on("data", scan);
+  child.stderr.on("data", scan);
+  child.on("error", (e) => {
+    errored = true;
+    if (e.code === "ENOENT")
+      console.error(
+        `tunnel: "${cfg.tunnelBin}" not found. Install cloudflared, or run your own ` +
+          `tunnel against http://127.0.0.1:${cfg.port}.`
+      );
+    else console.error("tunnel error:", e.message);
+  });
+  child.on("close", (code) => {
+    if (!errored && code) console.error(`tunnel exited (code ${code}); the bridge is still listening locally.`);
+  });
+  return child;
+}
+
 // ---------- Server ----------
 
 function createServer(cfg) {
@@ -567,12 +615,43 @@ if (require.main === module) {
     if (e.code === "EADDRINUSE") die(`port ${cfg.port} is already in use`);
     die("server error: " + e.message);
   });
+
+  let tunnelChild = null;
   server.listen(cfg.port, "127.0.0.1", () => {
     console.log(`thebridge listening on http://127.0.0.1:${cfg.port}`);
     console.log(`roots: ${cfg.roots.join(", ")}`);
     console.log(`permission mode: ${cfg.permissionMode}`);
-    console.log("expose it with: cloudflared tunnel --url http://127.0.0.1:" + cfg.port);
+    if (cfg.tunnel) {
+      console.log("starting tunnel...");
+      tunnelChild = startTunnel(cfg, (url) => {
+        console.log("");
+        console.log(`public URL: ${url}`);
+        console.log(`try it:     curl -H "Authorization: Bearer <token>" ${url}/health`);
+      });
+    } else {
+      console.log("expose it with: cloudflared tunnel --url http://127.0.0.1:" + cfg.port);
+      console.log("or set BRIDGE_TUNNEL=1 to start one automatically.");
+    }
   });
+
+  // Tear the tunnel and the server down together on Ctrl-C / kill.
+  let closing = false;
+  const shutdown = () => {
+    if (closing) return;
+    closing = true;
+    if (tunnelChild) tunnelChild.kill();
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
 }
 
-module.exports = { createServer, loadConfig, listSessions, readSessionMessages, resolveUnderRoots };
+module.exports = {
+  createServer,
+  loadConfig,
+  listSessions,
+  readSessionMessages,
+  resolveUnderRoots,
+  extractTunnelUrl,
+};
