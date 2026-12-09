@@ -1,3 +1,4 @@
 config.json
+workspace/
 node_modules/
 *.log

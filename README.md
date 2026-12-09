@@ -33,35 +33,38 @@ Everything runs through the official `claude` CLI on your own machine and your o
 Requires Node 18+ and Claude Code logged into your Pro account.
 
 ```bash
-# 1. install Claude Code once, and log in
-npm install -g @anthropic-ai/claude-code
-claude
+# once: install Claude Code and log in
+npm install -g @anthropic-ai/claude-code && claude
 
-# 2. get the code
+# then: clone and run
 git clone https://github.com/MithunSidhaarth/thebridge.git
 cd thebridge
-
-# 3. configure
-cp config.example.json config.json
-# edit config.json: set a token, point roots at a test folder
-
-# 4. run
 node server.js
 ```
 
-It listens on `127.0.0.1:4173`. Check it:
+That's it. The first run writes a `config.json` for you — a fresh random token and a safe default `workspace/` folder — and prints the token:
+
+```text
+first run: wrote config.json with a fresh token.
+token: 6dd1a8fc45e0d85f501dc5deee624a9fb6e37a6d71fa3e80
+root:  /path/to/thebridge/workspace   (edit roots in config.json to use your own folder)
+
+thebridge listening on http://127.0.0.1:4173
+```
+
+Point it at a real project by editing `roots` in `config.json`. Then check it:
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:4173/health
+curl -H "Authorization: Bearer <token>" http://127.0.0.1:4173/health
 ```
 
 Send a prompt:
 
 ```bash
 curl -X POST http://127.0.0.1:4173/sessions/new \
-  -H "Authorization: Bearer $TOKEN" \
+  -H "Authorization: Bearer <token>" \
   -H "Content-Type: application/json" \
-  -d '{"cwd": "/home/you/code/bridge-test", "prompt": "what does this folder do?"}'
+  -d '{"cwd": "/path/to/thebridge/workspace", "prompt": "what does this folder do?"}'
 ```
 
 ## Exposing it: the tunnel
@@ -73,7 +76,9 @@ thebridge binds to `127.0.0.1`, so on its own it is reachable only from your own
 Install [cloudflared](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/) once, then start the bridge with the tunnel turned on:
 
 ```bash
-BRIDGE_TUNNEL=1 node server.js
+node server.js --tunnel
+# or: npm run tunnel
+# or: BRIDGE_TUNNEL=1 node server.js
 # or set "tunnel": true in config.json
 ```
 
@@ -158,7 +163,7 @@ Start with a single empty test folder and no secrets in it. Widen `roots` once y
 node test.js
 ```
 
-47 checks against a stub `claude` binary and a fake `~/.claude`, exiting non-zero on the first failure: auth, session listing and filtering, root confinement in both directions (including `..` and symlink escapes), message reading, new and resumed prompts, the exact permission flags handed to the CLI, path-traversal rejection, file-read limits, malformed and oversized request bodies, the global concurrency cap, and tunnel-URL parsing.
+51 checks against a stub `claude` binary and a fake `~/.claude`, exiting non-zero on the first failure: auth, session listing and filtering, root confinement in both directions (including `..` and symlink escapes), message reading, new and resumed prompts, the exact permission flags handed to the CLI, path-traversal rejection, file-read limits, malformed and oversized request bodies, the global concurrency cap, tunnel-URL parsing, and the first-run config bootstrap.
 
 ## Notes
 

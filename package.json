@@ -5,6 +5,8 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
+    "tunnel": "node server.js --tunnel",
+    "setup": "node server.js --init",
     "test": "node test.js"
   },
   "license": "MIT",

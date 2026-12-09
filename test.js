@@ -12,7 +12,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const assert = require("assert");
-const { createServer, extractTunnelUrl } = require("./server.js");
+const { createServer, extractTunnelUrl, generateToken, writeInitialConfig } = require("./server.js");
 
 const TOKEN = "test-token-123";
 
@@ -291,6 +291,16 @@ async function main() {
       "https://brave-sky-9271.trycloudflare.com"
   );
   ok("returns null when there is no tunnel URL", extractTunnelUrl("Registered tunnel connection") === null);
+
+  // first-run bootstrap: a fresh config with a random token and a real root
+  ok("generated tokens are long and unique", generateToken().length === 48 && generateToken() !== generateToken());
+  const initDir = fs.mkdtempSync(path.join(os.tmpdir(), "bridge-init-"));
+  const init = writeInitialConfig(initDir);
+  const written = JSON.parse(fs.readFileSync(init.configPath, "utf8"));
+  ok("first run writes a config with a token", written.token === init.token && init.token.length === 48);
+  ok("first run defaults to a real, absolute workspace root", path.isAbsolute(written.roots[0]) && fs.existsSync(written.roots[0]));
+  ok("first run defaults to read-only plan mode", written.permissionMode === "plan");
+  fs.rmSync(initDir, { recursive: true, force: true });
 
   console.log(`\nAll ${n} checks passed.`);
   server.close();

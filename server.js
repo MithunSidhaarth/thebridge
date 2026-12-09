@@ -92,6 +92,31 @@ function loadConfig() {
   return cfg;
 }
 
+function generateToken() {
+  return crypto.randomBytes(24).toString("hex");
+}
+
+// First-run bootstrap: write a config.json with a fresh random token and a
+// single, safe default root (a `workspace/` folder next to the server) so the
+// very first `node server.js` just works, with no file to edit by hand.
+function writeInitialConfig(dir) {
+  const configPath = path.join(dir, "config.json");
+  const root = path.join(dir, "workspace");
+  fs.mkdirSync(root, { recursive: true });
+  const token = generateToken();
+  const config = {
+    token,
+    port: DEFAULT_PORT,
+    roots: [root],
+    permissionMode: DEFAULT_PERMISSION_MODE,
+    timeoutMs: DEFAULT_TIMEOUT_MS,
+    maxConcurrent: DEFAULT_MAX_CONCURRENT,
+    tunnel: false,
+  };
+  fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + "\n");
+  return { configPath, token, root };
+}
+
 function json(res, status, obj) {
   const body = JSON.stringify(obj, null, 2);
   res.writeHead(status, {
@@ -603,11 +628,53 @@ function createServer(cfg) {
   });
 }
 
-if (require.main === module) {
+const HELP = `thebridge — put your Claude Code on the network
+
+usage: node server.js [options]
+
+  --tunnel     start a cloudflared tunnel and print the public URL
+  --init       write a fresh config.json (random token, safe default root) and exit
+  --help, -h   show this help
+
+First run with no config.json and no BRIDGE_TOKEN writes config.json for you.
+Config keys and their env overrides are documented in the README.`;
+
+function main(argv) {
+  const args = {
+    tunnel: argv.includes("--tunnel"),
+    init: argv.includes("--init"),
+    help: argv.includes("--help") || argv.includes("-h"),
+  };
+  if (args.help) {
+    console.log(HELP);
+    return;
+  }
+
+  const cfgPath = path.join(__dirname, "config.json");
+
+  if (args.init) {
+    if (fs.existsSync(cfgPath)) die(`config.json already exists at ${cfgPath} — not overwriting it`);
+    const info = writeInitialConfig(__dirname);
+    console.log(`wrote ${info.configPath}`);
+    console.log(`token: ${info.token}`);
+    console.log(`root:  ${info.root}`);
+    console.log("edit roots in config.json to point at your real project, then: node server.js");
+    return;
+  }
+
+  // Zero-config first run: no config.json and no token in the environment.
+  if (!fs.existsSync(cfgPath) && !process.env.BRIDGE_TOKEN) {
+    const info = writeInitialConfig(__dirname);
+    console.log("first run: wrote config.json with a fresh token.");
+    console.log(`token: ${info.token}`);
+    console.log(`root:  ${info.root}   (edit roots in config.json to use your own folder)`);
+    console.log("");
+  }
+
   const cfg = loadConfig();
+  if (args.tunnel) cfg.tunnel = true;
   if (!cfg.token) {
-    console.error("No token set. Copy config.example.json to config.json and set a token,");
-    console.error("or export BRIDGE_TOKEN.");
+    console.error("No token set. Run `node server.js --init`, or export BRIDGE_TOKEN.");
     process.exit(1);
   }
   const server = createServer(cfg);
@@ -647,6 +714,8 @@ if (require.main === module) {
   process.on("SIGTERM", shutdown);
 }
 
+if (require.main === module) main(process.argv.slice(2));
+
 module.exports = {
   createServer,
   loadConfig,
@@ -654,4 +723,6 @@ module.exports = {
   readSessionMessages,
   resolveUnderRoots,
   extractTunnelUrl,
+  generateToken,
+  writeInitialConfig,
 };
