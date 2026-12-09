@@ -3,5 +3,6 @@
   "port": 4173,
   "roots": ["~/code/bridge-test"],
   "permissionMode": "plan",
-  "timeoutMs": 600000
+  "timeoutMs": 600000,
+  "maxConcurrent": 4
 }

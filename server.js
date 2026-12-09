@@ -18,8 +18,21 @@ const crypto = require("crypto");
 
 const DEFAULT_PORT = 4173;
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000; // Claude prompts can take minutes
+const DEFAULT_MAX_CONCURRENT = 4; // cap simultaneous claude processes
 const PERMISSION_MODES = ["plan", "default", "acceptEdits", "bypassPermissions"];
 const DEFAULT_PERMISSION_MODE = "plan"; // read-only: remote prompts cannot edit files
+
+// Expand a leading "~" (only "~" or "~/...") to the home directory.
+function expandHome(p) {
+  if (p === "~") return os.homedir();
+  if (p.startsWith("~/") || p.startsWith("~\\")) return path.join(os.homedir(), p.slice(2));
+  return p;
+}
+
+function die(msg) {
+  console.error(msg);
+  process.exit(1);
+}
 
 function loadConfig() {
   const cfg = {
@@ -35,28 +48,43 @@ function loadConfig() {
     allowedTools: process.env.BRIDGE_ALLOWED_TOOLS
       ? process.env.BRIDGE_ALLOWED_TOOLS.split(",").map((s) => s.trim()).filter(Boolean)
       : null,
+    maxConcurrent: Number(process.env.BRIDGE_MAX_CONCURRENT || DEFAULT_MAX_CONCURRENT),
   };
   const cfgPath = path.join(__dirname, "config.json");
   if (fs.existsSync(cfgPath)) {
+    let file;
     try {
-      const file = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
-      if (file.token && !process.env.BRIDGE_TOKEN) cfg.token = file.token;
-      if (file.port && !process.env.BRIDGE_PORT) cfg.port = file.port;
-      if (Array.isArray(file.roots) && file.roots.length && !process.env.BRIDGE_ROOTS)
-        cfg.roots = file.roots.map((r) => r.replace(/^~/, os.homedir()));
-      if (file.timeoutMs && !process.env.BRIDGE_TIMEOUT_MS) cfg.timeoutMs = file.timeoutMs;
-      if (file.permissionMode && !process.env.BRIDGE_PERMISSION_MODE) cfg.permissionMode = file.permissionMode;
-      if (Array.isArray(file.allowedTools) && file.allowedTools.length && !process.env.BRIDGE_ALLOWED_TOOLS)
-        cfg.allowedTools = file.allowedTools;
+      file = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
     } catch (e) {
-      console.error("config.json is not valid JSON:", e.message);
-      process.exit(1);
+      die("config.json is not valid JSON: " + e.message);
     }
+    if (file.token && !process.env.BRIDGE_TOKEN) cfg.token = file.token;
+    if (file.port != null && !process.env.BRIDGE_PORT) cfg.port = Number(file.port);
+    if (Array.isArray(file.roots) && file.roots.length && !process.env.BRIDGE_ROOTS)
+      cfg.roots = file.roots;
+    if (file.timeoutMs != null && !process.env.BRIDGE_TIMEOUT_MS) cfg.timeoutMs = Number(file.timeoutMs);
+    if (file.permissionMode && !process.env.BRIDGE_PERMISSION_MODE) cfg.permissionMode = file.permissionMode;
+    if (Array.isArray(file.allowedTools) && file.allowedTools.length && !process.env.BRIDGE_ALLOWED_TOOLS)
+      cfg.allowedTools = file.allowedTools;
+    if (file.maxConcurrent != null && !process.env.BRIDGE_MAX_CONCURRENT)
+      cfg.maxConcurrent = Number(file.maxConcurrent);
   }
-  if (!PERMISSION_MODES.includes(cfg.permissionMode)) {
-    console.error(`permissionMode must be one of: ${PERMISSION_MODES.join(", ")}`);
-    process.exit(1);
-  }
+
+  // Normalise roots up front so "~", relative paths and the values shown in
+  // /health and error messages are all the same absolute paths we enforce.
+  cfg.roots = cfg.roots.map((r) => String(r).trim()).filter(Boolean).map((r) => path.resolve(expandHome(r)));
+
+  // Validate: a bad value here should fail loudly at startup, not produce a
+  // server that silently times out every prompt or exposes nothing.
+  if (!cfg.roots.length) die("roots is empty: set at least one allowed folder");
+  if (!Number.isInteger(cfg.port) || cfg.port < 0 || cfg.port > 65535)
+    die(`port must be an integer 0-65535, got: ${cfg.port}`);
+  if (!Number.isFinite(cfg.timeoutMs) || cfg.timeoutMs <= 0)
+    die(`timeoutMs must be a positive number, got: ${cfg.timeoutMs}`);
+  if (!Number.isInteger(cfg.maxConcurrent) || cfg.maxConcurrent < 1)
+    die(`maxConcurrent must be an integer >= 1, got: ${cfg.maxConcurrent}`);
+  if (!PERMISSION_MODES.includes(cfg.permissionMode))
+    die(`permissionMode must be one of: ${PERMISSION_MODES.join(", ")}`);
   return cfg;
 }
 
@@ -72,19 +100,46 @@ function json(res, status, obj) {
 function readBody(req, limit = 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0;
+    let done = false;
     const chunks = [];
     req.on("data", (c) => {
+      if (done) return; // over limit: keep draining the socket, discard the rest
       size += c.length;
       if (size > limit) {
+        done = true;
         reject(new Error("body too large"));
-        req.destroy();
-        return;
+        return; // do NOT destroy the socket, or the error response can't be sent
       }
       chunks.push(c);
     });
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    req.on("error", reject);
+    req.on("end", () => {
+      if (!done) resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    req.on("error", (e) => {
+      if (!done) reject(e);
+    });
   });
+}
+
+// Read and JSON-parse a request body, mapping the two failure modes to proper
+// HTTP statuses (413 too large, 400 malformed) instead of a blanket 500.
+async function readJsonBody(req) {
+  let raw;
+  try {
+    raw = await readBody(req);
+  } catch {
+    const err = new Error("request body too large");
+    err.httpStatus = 413;
+    throw err;
+  }
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    const err = new Error("invalid JSON body");
+    err.httpStatus = 400;
+    throw err;
+  }
 }
 
 function timingSafeEqual(a, b) {
@@ -131,9 +186,14 @@ function parseJsonlFile(file) {
   return events;
 }
 
-function summarizeSession(cfg, projectSlug, file) {
+function summarizeSession(projectSlug, file) {
   const id = path.basename(file, ".jsonl");
-  const stat = fs.statSync(file);
+  let mtime = null;
+  try {
+    mtime = fs.statSync(file).mtime.toISOString();
+  } catch {
+    /* file vanished mid-scan */
+  }
   let summary = null;
   let firstPrompt = null;
   let messageCount = 0;
@@ -161,21 +221,33 @@ function summarizeSession(cfg, projectSlug, file) {
     summary,
     firstPrompt,
     messageCount,
-    updatedAt: stat.mtime.toISOString(),
+    updatedAt: mtime,
   };
 }
 
 function listSessions(cfg, projectFilter) {
   const dir = projectsDir(cfg);
   const out = [];
-  if (!fs.existsSync(dir)) return out;
-  for (const slug of fs.readdirSync(dir)) {
-    const pdir = path.join(dir, slug);
-    if (!fs.statSync(pdir).isDirectory()) continue;
+  let slugs;
+  try {
+    slugs = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return out; // no projects dir yet
+  }
+  for (const slugEnt of slugs) {
+    if (!slugEnt.isDirectory()) continue;
+    const slug = slugEnt.name;
     if (projectFilter && !slug.includes(projectFilter)) continue;
-    for (const f of fs.readdirSync(pdir)) {
+    const pdir = path.join(dir, slug);
+    let files;
+    try {
+      files = fs.readdirSync(pdir);
+    } catch {
+      continue; // removed between listing and reading
+    }
+    for (const f of files) {
       if (!f.endsWith(".jsonl")) continue;
-      const s = summarizeSession(cfg, slug, path.join(pdir, f));
+      const s = summarizeSession(slug, path.join(pdir, f));
       // only sessions whose project folder is inside the allowed roots
       if (s.cwd && isUnderRoots(cfg, s.cwd)) out.push(s);
     }
@@ -192,7 +264,7 @@ function findSessionFile(cfg, sessionId, projectFilter) {
     if (projectFilter && !slug.includes(projectFilter)) continue;
     const file = path.join(dir, slug, sessionId + ".jsonl");
     if (fs.existsSync(file)) {
-      const s = summarizeSession(cfg, slug, file);
+      const s = summarizeSession(slug, file);
       // refuse sessions outside the allowed roots
       if (!s.cwd || !isUnderRoots(cfg, s.cwd)) return null;
       return { file, project: slug, cwd: s.cwd };
@@ -225,6 +297,7 @@ function readSessionMessages(cfg, sessionId, projectFilter, limit) {
 // ---------- Headless Claude Code invocations ----------
 
 const sessionLocks = new Set();
+let inFlight = 0; // number of claude processes currently running
 
 // Every remote prompt runs with explicit permission flags. The default is
 // plan mode (read-only); loosening it is a deliberate config change.
@@ -237,9 +310,12 @@ function claudeArgs(cfg, base) {
 
 function runClaude(cfg, args, cwd) {
   return new Promise((resolve) => {
+    // Don't leak the bridge's own secrets into the claude child process.
+    const childEnv = { ...process.env };
+    delete childEnv.BRIDGE_TOKEN;
     const child = spawn(cfg.claudeBin, args, {
       cwd,
-      env: process.env,
+      env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
     });
     let out = "";
@@ -279,7 +355,6 @@ function runClaude(cfg, args, cwd) {
           result: parsed.result != null ? parsed.result : out.trim(),
           durationMs: parsed.duration_ms || null,
           costUsd: parsed.total_cost_usd != null ? parsed.total_cost_usd : null,
-          raw: undefined,
         });
       } else {
         resolve({ ok: true, status: 200, sessionId: null, result: out.trim() });
@@ -297,8 +372,16 @@ async function promptNewSession(cfg, body) {
   if (!dir) return { status: 403, obj: { error: "cwd is outside the allowed roots", roots: cfg.roots } };
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory())
     return { status: 400, obj: { error: `cwd does not exist: ${dir}` } };
+  if (inFlight >= cfg.maxConcurrent)
+    return { status: 429, obj: { error: "server busy: too many prompts running, retry shortly" } };
   const args = claudeArgs(cfg, ["-p", prompt, "--output-format", "json"]);
-  const r = await runClaude(cfg, args, dir);
+  inFlight++;
+  let r;
+  try {
+    r = await runClaude(cfg, args, dir);
+  } finally {
+    inFlight--;
+  }
   if (!r.ok) return { status: r.status, obj: { error: r.error, stderr: r.stderr } };
   return {
     status: 200,
@@ -320,8 +403,11 @@ async function promptExistingSession(cfg, sessionId, body) {
     if (!d) return { status: 403, obj: { error: "cwd is outside the allowed roots", roots: cfg.roots } };
     dir = d;
   }
-  if (!dir || !fs.existsSync(dir)) dir = path.resolve(cfg.roots[0].replace(/^~/, os.homedir()));
+  if (!dir || !fs.existsSync(dir)) dir = realResolve(cfg.roots[0]);
+  if (inFlight >= cfg.maxConcurrent)
+    return { status: 429, obj: { error: "server busy: too many prompts running, retry shortly" } };
   sessionLocks.add(sessionId);
+  inFlight++;
   try {
     const args = claudeArgs(cfg, ["--resume", sessionId, "-p", prompt, "--output-format", "json"]);
     const r = await runClaude(cfg, args, dir);
@@ -331,17 +417,31 @@ async function promptExistingSession(cfg, sessionId, body) {
       obj: { sessionId: r.sessionId || sessionId, result: r.result, durationMs: r.durationMs, costUsd: r.costUsd },
     };
   } finally {
+    inFlight--;
     sessionLocks.delete(sessionId);
   }
 }
 
 // ---------- File browsing (read-only, confined to cfg.roots) ----------
 
+// Resolve real paths where they exist so a symlink inside a root cannot be
+// used to point the bridge at a target outside the roots. Non-existent paths
+// (e.g. a session's recorded cwd that was since deleted) fall back to a plain
+// lexical resolve, which is fine because they are only ever hidden, not served.
+function realResolve(p) {
+  const abs = path.resolve(expandHome(p));
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
 function resolveUnderRoots(cfg, p) {
   if (!p || typeof p !== "string") return null;
-  const abs = path.resolve(p.replace(/^~/, os.homedir()));
+  const abs = realResolve(p);
   for (const root of cfg.roots) {
-    const r = path.resolve(root.replace(/^~/, os.homedir()));
+    const r = realResolve(root);
     if (abs === r || abs.startsWith(r + path.sep)) return abs;
   }
   return null;
@@ -364,26 +464,42 @@ function handleFiles(cfg, url) {
       .map((e) => ({
         name: e.name,
         type: e.isDirectory() ? "dir" : "file",
-        size: e.isFile() ? fs.statSync(path.join(abs, e.name)).size : null,
+        size: e.isFile() ? safeSize(path.join(abs, e.name)) : null,
       }))
       .sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : 1));
     return { status: 200, obj: { path: abs, type: "dir", entries } };
   }
-  const max = Number(url.searchParams.get("maxBytes") || 200 * 1024);
+  if (!stat.isFile()) return { status: 400, obj: { error: "not a regular file", path: abs } };
+  const DEFAULT_MAX = 200 * 1024;
+  let max = Number(url.searchParams.get("maxBytes"));
+  if (!Number.isFinite(max) || max <= 0) max = DEFAULT_MAX;
+  const want = Math.min(max, stat.size);
+  const buf = Buffer.alloc(want);
   const fd = fs.openSync(abs, "r");
-  const buf = Buffer.alloc(Math.min(max, stat.size));
-  fs.readSync(fd, buf, 0, buf.length, 0);
-  fs.closeSync(fd);
+  let read = 0;
+  try {
+    if (want > 0) read = fs.readSync(fd, buf, 0, want, 0);
+  } finally {
+    fs.closeSync(fd);
+  }
   return {
     status: 200,
     obj: {
       path: abs,
       type: "file",
       size: stat.size,
-      truncated: stat.size > buf.length,
-      content: buf.toString("utf8"),
+      truncated: stat.size > read,
+      content: buf.slice(0, read).toString("utf8"),
     },
   };
+}
+
+function safeSize(file) {
+  try {
+    return fs.statSync(file).size;
+  } catch {
+    return null;
+  }
 }
 
 // ---------- Server ----------
@@ -418,13 +534,13 @@ function createServer(cfg) {
         return json(res, 200, r);
       }
       if (req.method === "POST" && url.pathname === "/sessions/new") {
-        const body = JSON.parse((await readBody(req)) || "{}");
+        const body = await readJsonBody(req);
         const r = await promptNewSession(cfg, body);
         return json(res, r.status, r.obj);
       }
       const promptMatch = /^\/sessions\/([^/]+)\/prompt$/.exec(url.pathname);
       if (req.method === "POST" && promptMatch) {
-        const body = JSON.parse((await readBody(req)) || "{}");
+        const body = await readJsonBody(req);
         const r = await promptExistingSession(cfg, promptMatch[1], body);
         return json(res, r.status, r.obj);
       }
@@ -434,7 +550,7 @@ function createServer(cfg) {
       }
       return json(res, 404, { error: "unknown route" });
     } catch (e) {
-      return json(res, 500, { error: e.message });
+      return json(res, e.httpStatus || 500, { error: e.message });
     }
   });
 }
@@ -447,9 +563,15 @@ if (require.main === module) {
     process.exit(1);
   }
   const server = createServer(cfg);
+  server.on("error", (e) => {
+    if (e.code === "EADDRINUSE") die(`port ${cfg.port} is already in use`);
+    die("server error: " + e.message);
+  });
   server.listen(cfg.port, "127.0.0.1", () => {
-    console.log(`claude-bridge listening on http://127.0.0.1:${cfg.port}`);
-    console.log("Expose it with: cloudflared tunnel --url http://127.0.0.1:" + cfg.port);
+    console.log(`thebridge listening on http://127.0.0.1:${cfg.port}`);
+    console.log(`roots: ${cfg.roots.join(", ")}`);
+    console.log(`permission mode: ${cfg.permissionMode}`);
+    console.log("expose it with: cloudflared tunnel --url http://127.0.0.1:" + cfg.port);
   });
 }
 

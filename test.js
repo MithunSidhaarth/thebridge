@@ -104,6 +104,7 @@ for a in "$@"; do
   prev="$a"
 done
 if [ "$prompt" = "FAIL" ]; then echo "boom" >&2; exit 1; fi
+if [ "$prompt" = "SLEEP" ]; then sleep 0.5; fi
 if [ -z "$sid" ]; then sid="new-$(date +%s%N)"; fi
 if [ "$out_json" = "1" ]; then
   printf '{"type":"result","subtype":"success","is_error":false,"result":"STUB_REPLY: %s","session_id":"%s","duration_ms":3,"total_cost_usd":0.001}\\n' "$prompt" "$sid"
@@ -122,12 +123,18 @@ async function startServer(cfg) {
   const H = { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" };
   return {
     server,
+    base,
     get: async (p, headers = H) => {
       const r = await fetch(base + p, { headers });
       return { status: r.status, body: await r.json() };
     },
     post: async (p, obj) => {
       const r = await fetch(base + p, { method: "POST", headers: H, body: JSON.stringify(obj) });
+      return { status: r.status, body: await r.json() };
+    },
+    // POST a raw (possibly malformed) body, for error-path tests.
+    postRaw: async (p, raw) => {
+      const r = await fetch(base + p, { method: "POST", headers: H, body: raw });
       return { status: r.status, body: await r.json() };
     },
   };
@@ -150,7 +157,7 @@ async function main() {
     timeoutMs: 10000,
     permissionMode: "plan",
   };
-  const { server, get, post } = await startServer(cfg);
+  const { server, get, post, postRaw } = await startServer(cfg);
 
   let n = 0;
   const ok = (name, cond) => {
@@ -232,6 +239,22 @@ async function main() {
   ok("reads a file", r.status === 200 && r.body.content === "hello bridge\n");
   r = await get(`/files?path=/etc`);
   ok("blocks paths outside the roots (403)", r.status === 403);
+  r = await get(`/files?path=${encodeURIComponent(path.join(fx.codeDir, "hello.txt"))}&maxBytes=5`);
+  ok("maxBytes truncates a file read", r.status === 200 && r.body.content === "hello" && r.body.truncated === true);
+  r = await get(`/files?path=${encodeURIComponent(path.join(fx.codeDir, "hello.txt"))}&maxBytes=abc`);
+  ok("a bad maxBytes falls back to the default instead of crashing", r.status === 200 && r.body.content === "hello bridge\n");
+
+  // symlink cannot escape the roots: a link inside a root pointing outside it
+  const escape = path.join(fx.codeDir, "escape");
+  fs.symlinkSync(fx.outsideCwd, escape);
+  r = await get(`/files?path=${encodeURIComponent(escape)}`);
+  ok("a symlink pointing outside the roots is blocked (403)", r.status === 403);
+
+  // malformed and oversized bodies get proper statuses, not a blanket 500
+  r = await postRaw("/sessions/new", "{not json");
+  ok("malformed JSON body rejected (400)", r.status === 400);
+  r = await postRaw("/sessions/new", JSON.stringify({ cwd: fx.codeDir, prompt: "x".repeat(1024 * 1024 + 10) }));
+  ok("oversized body rejected (413)", r.status === 413);
 
   // unknown route
   r = await get("/nope");
@@ -247,6 +270,19 @@ async function main() {
   r = await s2.get("/health");
   ok("health reports the loosened mode", r.body.permissionMode === "acceptEdits");
   s2.server.close();
+
+  // global concurrency cap: with maxConcurrent 1, a second simultaneous prompt
+  // is refused with 429 rather than spawning another claude process
+  const cfg3 = { ...cfg, maxConcurrent: 1 };
+  const s3 = await startServer(cfg3);
+  const [ra, rb] = await Promise.all([
+    s3.post("/sessions/new", { cwd: fx.codeDir, prompt: "SLEEP" }),
+    s3.post("/sessions/new", { cwd: fx.codeDir, prompt: "SLEEP" }),
+  ]);
+  const statuses = [ra.status, rb.status].sort();
+  ok("concurrency cap lets one prompt run", statuses[0] === 200);
+  ok("concurrency cap refuses the overflow with 429", statuses[1] === 429);
+  s3.server.close();
 
   console.log(`\nAll ${n} checks passed.`);
   server.close();

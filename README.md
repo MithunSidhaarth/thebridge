@@ -75,9 +75,9 @@ Every request needs `Authorization: Bearer <token>`.
 | `GET` | `/sessions/<id>/messages?limit=N` | | the session's messages, most recent `N` if given |
 | `POST` | `/sessions/new` | `{"cwd": "...", "prompt": "..."}` | `sessionId`, reply text, duration, cost |
 | `POST` | `/sessions/<id>/prompt` | `{"prompt": "..."}` | reply text from the resumed session |
-| `GET` | `/files?path=<dir or file>` | | directory listing, or file contents |
+| `GET` | `/files?path=<dir or file>&maxBytes=N` | | directory listing, or file contents (truncated to `maxBytes`, default 200 KB) |
 
-Prompts are answered synchronously and can take minutes. One prompt per session at a time; a second gets `409` while the first is running.
+Prompts are answered synchronously and can take minutes. One prompt per session at a time; a second gets `409` while the first is running. Across all sessions, no more than `maxConcurrent` prompts run at once; the overflow gets `429`.
 
 ## Configuration
 
@@ -87,12 +87,15 @@ Settings come from `config.json` next to `server.js`. Each key has an environmen
 | --- | --- | --- | --- |
 | `token` | `BRIDGE_TOKEN` | none, required | Bearer token for every request |
 | `port` | `BRIDGE_PORT` | `4173` | Port to listen on, localhost only |
-| `roots` | `BRIDGE_ROOTS` | `~` | Comma-separated folders the bridge may touch. Sessions, prompts and file reads are all confined to these |
+| `roots` | `BRIDGE_ROOTS` | `~` | Comma-separated folders the bridge may touch. Sessions, prompts and file reads are all confined to these. Set it explicitly: the default is your **entire home directory** |
 | `permissionMode` | `BRIDGE_PERMISSION_MODE` | `plan` | What a remote prompt may do: `plan` (read-only), `default`, `acceptEdits`, `bypassPermissions` |
 | `allowedTools` | `BRIDGE_ALLOWED_TOOLS` | none | Optional comma-separated tool allowlist passed to `claude --allowedTools` |
 | `timeoutMs` | `BRIDGE_TIMEOUT_MS` | `600000` | How long a single prompt may run before it is killed |
+| `maxConcurrent` | `BRIDGE_MAX_CONCURRENT` | `4` | Most prompts allowed to run at once across all sessions; the overflow gets `429` |
 | `claudeHome` | `CLAUDE_HOME` | `~/.claude` | Where sessions are read from |
 | `claudeBin` | `CLAUDE_BIN` | `claude` | Path to the CLI, if it is not on `PATH` |
+
+An environment variable wins over the same key in `config.json`. Paths may start with `~`. A missing token, or an out-of-range `port`, `timeoutMs` or `maxConcurrent`, stops the server at startup rather than running misconfigured.
 
 Generate a token with `openssl rand -hex 24`.
 
@@ -101,7 +104,7 @@ Generate a token with `openssl rand -hex 24`.
 This server runs prompts on your machine, so the defaults are deliberately tight.
 
 - **Read-only prompts.** Remote prompts run with `--permission-mode plan`: Claude can read and answer, but not edit files or run commands. Loosening that is a change in your `config.json`, never something a caller can ask for per request.
-- **Roots are a hard boundary.** Sessions whose project folder sits outside `roots` are invisible, `cwd` outside `roots` is rejected with `403` (including `..` escapes), and file browsing cannot leave them.
+- **Roots are a hard boundary.** Sessions whose project folder sits outside `roots` are invisible, `cwd` outside `roots` is rejected with `403` (including `..` escapes and symlinks that point out of a root), and file browsing cannot leave them.
 - **Token on everything.** Wrong or missing token, `401`, no information leaked.
 - **Localhost only.** The process binds to `127.0.0.1`. The tunnel decides what gets out, so closing the tunnel closes the door.
 - **One prompt per session.** Concurrent prompts on the same session are refused rather than interleaved.
@@ -114,7 +117,7 @@ Start with a single empty test folder and no secrets in it. Widen `roots` once y
 node test.js
 ```
 
-38 checks against a stub `claude` binary and a fake `~/.claude`: auth, session listing and filtering, root confinement in both directions, message reading, new and resumed prompts, the exact permission flags handed to the CLI, and path-traversal rejection.
+45 checks against a stub `claude` binary and a fake `~/.claude`, exiting non-zero on the first failure: auth, session listing and filtering, root confinement in both directions (including `..` and symlink escapes), message reading, new and resumed prompts, the exact permission flags handed to the CLI, path-traversal rejection, file-read limits, malformed and oversized request bodies, and the global concurrency cap.
 
 ## Notes
 
