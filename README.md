@@ -67,6 +67,22 @@ curl -X POST http://127.0.0.1:4173/sessions/new \
   -d '{"cwd": "/path/to/thebridge/workspace", "prompt": "what does this folder do?"}'
 ```
 
+### All the commands
+
+```bash
+# install Claude Code once, and log in
+npm install -g @anthropic-ai/claude-code && claude
+
+# get the code
+git clone https://github.com/MithunSidhaarth/thebridge.git && cd thebridge
+
+node server.js            # run (first run writes config.json with a token)
+node server.js --tunnel   # run and start a public cloudflared tunnel
+node server.js --init     # write a fresh config.json and exit
+node server.js --help     # list the options
+node test.js              # run the test suite
+```
+
 ## Exposing it: the tunnel
 
 thebridge binds to `127.0.0.1`, so on its own it is reachable only from your own machine. To use it from your phone or a remote assistant, put an HTTPS tunnel in front.
