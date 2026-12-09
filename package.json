@@ -1,0 +1,32 @@
+{
+  "name": "thebridge",
+  "version": "1.0.0",
+  "description": "A small local HTTP server that puts your Claude Code on the network, on your own machine and your own Pro plan.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "claude",
+    "claude-code",
+    "http",
+    "bridge",
+    "tunnel"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MithunSidhaarth/thebridge.git"
+  },
+  "author": "Mithun Sidhaarth",
+  "files": [
+    "server.js",
+    "config.example.json",
+    "README.md",
+    "LICENSE"
+  ]
+}

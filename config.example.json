@@ -1,0 +1,7 @@
+{
+  "token": "pick-a-long-random-string-here",
+  "port": 4173,
+  "roots": ["~/code/bridge-test"],
+  "permissionMode": "plan",
+  "timeoutMs": 600000
+}
